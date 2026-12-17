@@ -1,0 +1,6 @@
+# 外部资源
+bluetooth_dev_IOT5064/
+
+# Python
+__pycache__/
+*.pyc
