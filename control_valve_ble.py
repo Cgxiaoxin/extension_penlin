@@ -16,6 +16,9 @@
 注意:
   - 先关闭 BleUart / 断开系统蓝牙对该模块的连接(BLE 从机同一时间只能被一个主机连接)
   - 脚本每次连接会自动把模块串口设为 9600 8N1
+  - 默认按 BlueZ 缓存直连 (建议执行一次 `bluetoothctl trust <MAC>` 使设备常驻 BlueZ 缓存)
+  - open/close 默认不做动作前读角度, 需要时加 --pre-read
+  - 退出时只等待 --disconnect-wait 秒; 紧接着再次运行会先等待上次链路释放 (约 2s)
 """
 
 from __future__ import annotations
@@ -180,12 +183,22 @@ class BleUartLink:
     RX_BUF_MAX = 256
 
     def __init__(
-        self, client: BleakClient, rx_uuid: str, tx_uuid: str, disconnected_evt: asyncio.Event
+        self,
+        client: BleakClient,
+        rx_uuid: str,
+        tx_uuid: str,
+        disconnected_evt: asyncio.Event,
+        *,
+        rx_timeout: float = 0.5,
+        retry_delay: float = 0.05,
     ) -> None:
         self.client = client
         self.rx_uuid = rx_uuid
         self.tx_uuid = tx_uuid
         self.disconnected_evt = disconnected_evt
+        # 实测读事务 RTT 约 120~210ms (BLE 连接间隔主导), 0.5s 超时留足余量
+        self.rx_timeout = rx_timeout
+        self.retry_delay = retry_delay
         self._buf = bytearray()
         self._rx_evt = asyncio.Event()
         self._lock = asyncio.Lock()
@@ -264,13 +277,13 @@ async def transact_retry(
     *,
     tag: str,
     retries: int = 3,
-    wait_s: float = 1.0,
-    retry_delay: float = 0.15,
     validator: Callable[[bytes], None] | None = None,
 ) -> bytes:
     """带重试的 Modbus 事务: 自动对超时、CRC 错误、ACK 不一致及从站忙进行重发。"""
     last_err: Exception | None = None
     attempts = max(1, retries)
+    wait_s = link.rx_timeout
+    retry_delay = link.retry_delay
 
     for attempt in range(1, attempts + 1):
         prefix = f"[{tag}]" if attempt == 1 else f"[{tag} retry {attempt}/{attempts}]"
@@ -389,6 +402,20 @@ def bluez_cached_device(mac: str, adapter: str) -> BLEDevice:
     return BLEDevice(mac, None, {"path": path, "props": {"Adapter": adapter_path, "Alias": mac}})
 
 
+async def wait_stale_link_released(dev: BLEDevice, timeout_s: float = 3.0) -> None:
+    """上次会话快速退出后 BlueZ 可能仍在释放链路; 此时 bleak 会跳过 Connect 并在随后掉线, 需等其断开。"""
+    from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+
+    manager = await get_global_bluez_manager()
+    path = dev.details["path"]
+    if not manager.is_connected(path):
+        return
+    print("[conn] BlueZ 中该设备仍处于连接态 (上次会话正在释放), 等待断开...")
+    deadline = time.monotonic() + timeout_s
+    while manager.is_connected(path) and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+
+
 async def connect_with_retry(
     mac: str,
     baud: int,
@@ -399,6 +426,7 @@ async def connect_with_retry(
     direct: bool = True,
     scan_timeout: float = 10.0,
     conn_timeout: float = 15.0,
+    cfg_settle_s: float = 0.1,
 ) -> tuple[BleakClient, asyncio.Event]:
     """带退避重试的 BLE 连接 + 串口参数初始化。
 
@@ -433,6 +461,7 @@ async def connect_with_retry(
                     raise BleConnectError(
                         f"扫描 {scan_timeout:.0f}s 未找到设备 {mac} (检查模块供电及是否被其它主机占用)"
                     )
+            await wait_stale_link_released(dev)
             t_found = time.monotonic()
 
             client = BleakClient(dev, disconnected_callback=_on_disconnect, timeout=conn_timeout)
@@ -447,7 +476,9 @@ async def connect_with_retry(
                 f"(find {t_found - t0:.2f}s, connect {t_conn - t_found:.2f}s, "
                 f"cfg {time.monotonic() - t_conn:.2f}s)"
             )
-            await sleep_with_disconnect_guard(0.3, disconnected_evt)
+            # 配置写为带响应写, 返回即已被模块接收; 仅留短暂时间让模块切换串口参数
+            if cfg_settle_s > 0:
+                await sleep_with_disconnect_guard(cfg_settle_s, disconnected_evt)
             return client, disconnected_evt
 
         except (BleConnectError, BleakError, TimeoutError, asyncio.TimeoutError, OSError) as e:
@@ -480,6 +511,19 @@ async def connect_with_retry(
     raise BleConnectError(f"经过 {attempts} 次尝试仍无法建立 BLE 连接: {last_err}")
 
 
+async def disconnect_quick(client: BleakClient, wait_s: float) -> None:
+    """下发 BlueZ Disconnect 后最多等待 wait_s。
+
+    BlueZ 确认链路释放约需 2s; Disconnect 请求一经发出, 即使本进程提前退出 bluetoothd 也会完成断开。
+    """
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=wait_s)
+    except asyncio.TimeoutError:
+        print(f"[ble] disconnect 已下发, 不再等待链路释放确认 (>{wait_s:.1f}s)")
+    except Exception:
+        pass
+
+
 async def run() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
@@ -495,7 +539,14 @@ async def run() -> int:
     ap.add_argument("--tx-retries", type=int, default=3, help="单次 Modbus 事务最大尝试次数 (默认 3)")
     ap.add_argument("--tol", type=float, default=3.0, help="到位角度容差 ° (默认 3.0, 手册精度 ±3%%≈±2.7°)")
     ap.add_argument("--reach-timeout", type=float, default=6.5, help="到位等待超时秒数 (默认 6.5s)")
-    ap.add_argument("--poll-interval", type=float, default=0.3, help="到位轮询间隔秒数 (默认 0.3s)")
+    ap.add_argument("--poll-interval", type=float, default=0.2, help="到位轮询间隔秒数 (默认 0.2s)")
+    ap.add_argument("--rx-timeout", type=float, default=0.5, help="单次 Modbus 响应超时秒数 (默认 0.5s)")
+    ap.add_argument("--retry-delay", type=float, default=0.05, help="Modbus 重发间隔秒数 (默认 0.05s)")
+    ap.add_argument("--cfg-settle", type=float, default=0.1, help="下发串口参数后等待秒数 (默认 0.1s)")
+    ap.add_argument("--pre-read", action="store_true", help="open/close 前先读一次当前角度 (默认跳过)")
+    ap.add_argument(
+        "--disconnect-wait", type=float, default=0.3, help="退出时等待断开确认的最长秒数 (默认 0.3s)"
+    )
     args = ap.parse_args()
 
     rx_uuid, tx_uuid = UART_CHARS[args.chan]
@@ -511,12 +562,21 @@ async def run() -> int:
             closing_guard=closing_guard,
             adapter=args.adapter,
             direct=not args.scan,
+            cfg_settle_s=args.cfg_settle,
         )
         print(f"channel={args.chan}")
-        link = BleUartLink(client, rx_uuid, tx_uuid, disconnected_evt)
+        link = BleUartLink(
+            client,
+            rx_uuid,
+            tx_uuid,
+            disconnected_evt,
+            rx_timeout=args.rx_timeout,
+            retry_delay=args.retry_delay,
+        )
         await link.start()
 
-        await read_position(link, tag="before", retries=args.tx_retries)
+        if args.action == "read" or args.pre_read:
+            await read_position(link, tag="before", retries=args.tx_retries)
 
         if args.action in ("open", "close"):
             cmd = CMD_SET_90 if args.action == "open" else CMD_SET_0
@@ -551,10 +611,7 @@ async def run() -> int:
             await link.close()
         if client is not None and client.is_connected:
             closing_guard[0] = True
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
+            await disconnect_quick(client, args.disconnect_wait)
 
 
 if __name__ == "__main__":
