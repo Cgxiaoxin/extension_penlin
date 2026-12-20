@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""FH-RS RS485 阀 Modbus-RTU,经 IOT5064(CH9141) 蓝牙转串口控制。
+"""FH-RS RS485 比例调节阀 Modbus-RTU,经 IOT5064(CH9141) 蓝牙转串口控制。
 
 用法:
-python3 control_valve_ble.py --action read   # 读角度
-python3 control_valve_ble.py --action open   # 开 90°
-python3 control_valve_ble.py --action close  # 关 0°
+  python3 control_valve_ble.py --action read   # 读角度
+  python3 control_valve_ble.py --action open   # 开 90° (闭环轮询到位)
+  python3 control_valve_ble.py --action close  # 关 0°  (闭环轮询到位)
+
+退出码:
+  0 - 成功 (读成功 / 写 ACK 确认且轮询到位)
+  2 - 蓝牙连接错误 (未扫描到设备 / 连接重试耗尽 / 中途断连)
+  3 - Modbus 通信超时 (重试耗尽仍无完整响应)
+  4 - Modbus 协议错误 (CRC 校验失败 / 从站异常码 / 写 ACK 回显不匹配)
+  5 - 阀门未到位 (写 ACK 成功,但超时未进入目标角度容差范围)
 
 注意:
-- 先关闭 BleUart / 断开系统蓝牙对该模块的连接(BLE 从机同一时间只能被一个主机连接)
-- 脚本每次连接会自动把模块串口设为 9600 8N1(BleUart 的设置按钮在本机会失败,不用管)
+  - 先关闭 BleUart / 断开系统蓝牙对该模块的连接(BLE 从机同一时间只能被一个主机连接)
+  - 脚本每次连接会自动把模块串口设为 9600 8N1
 """
 
 from __future__ import annotations
@@ -17,12 +24,21 @@ import argparse
 import asyncio
 import struct
 import sys
+import time
+from typing import Callable
 
 from bleak import BleakClient, BleakScanner
-
-from control_valve import CMD_READ_POS, CMD_SET_0, CMD_SET_90, hx, parse_pos
+from bleak.exc import BleakError
 
 DEFAULT_MAC = "DC:04:5A:0E:3A:9E"
+SLAVE_ADDR = 0x01
+
+# 退出码定义
+EXIT_OK = 0
+EXIT_CONNECT_ERR = 2
+EXIT_TIMEOUT_ERR = 3
+EXIT_PROTOCOL_ERR = 4
+EXIT_NOT_REACHED = 5
 
 # 透传服务: (RX notify, TX write)
 UART_CHARS = {
@@ -30,8 +46,113 @@ UART_CHARS = {
     "ffe": ("0000ffe1-0000-1000-8000-00805f9b34fb", "0000ffe2-0000-1000-8000-00805f9b34fb"),
 }
 
-
 CFG_UUID = "0000fff3-0000-1000-8000-00805f9b34fb"  # CH9140 配置特征
+
+# 标准命令帧 (slave=0x01, 寄存器单位 0.01°, 0x2328 = 9000 -> 90.00°)
+CMD_READ_POS = bytes.fromhex("01 03 00 03 00 01 74 0A")
+CMD_SET_0 = bytes.fromhex("01 06 00 01 00 00 D8 0A")
+CMD_SET_90 = bytes.fromhex("01 06 00 01 23 28 C1 24")
+
+MODBUS_EXC_DESC = {
+    0x01: "非法功能码 (Illegal Function)",
+    0x02: "非法数据地址 (Illegal Data Address)",
+    0x03: "非法数据值 (Illegal Data Value)",
+    0x04: "从站设备故障 (Slave Device Failure)",
+    0x06: "从站设备忙 (Slave Device Busy)",
+}
+
+
+# ---------------- 异常定义 ----------------
+class BleConnectError(Exception):
+    """BLE 扫描失败、连接失败或中途意外断开。"""
+
+
+class ModbusTimeoutError(Exception):
+    """Modbus 等待响应超时。"""
+
+
+class ModbusProtocolError(Exception):
+    """Modbus 协议层错误基类。"""
+
+
+class ModbusCRCError(ModbusProtocolError):
+    """收到响应字节但帧不完整或 CRC16 校验失败。"""
+
+
+class ModbusAckError(ModbusProtocolError):
+    """写寄存器响应回显与请求不一致。"""
+
+
+class ModbusExceptionError(ModbusProtocolError):
+    """从站返回 Modbus 异常响应帧 (功能码最高位为 1)。"""
+
+    def __init__(self, req_fc: int, exc_code: int, raw: bytes) -> None:
+        self.req_fc = req_fc
+        self.exc_code = exc_code
+        self.raw = raw
+        desc = MODBUS_EXC_DESC.get(exc_code, "未知异常")
+        super().__init__(
+            f"从站返回异常帧: FC=0x{req_fc | 0x80:02X}, 异常码=0x{exc_code:02X} ({desc}), RX={hx(raw)}"
+        )
+
+
+class ValveNotReachedError(Exception):
+    """写指令已确认,但阀门在规定时间内未到达目标角度。"""
+
+
+# ---------------- 协议工具 ----------------
+def hx(data: bytes | bytearray) -> str:
+    return " ".join(f"{b:02X}" for b in data) if data else "(empty)"
+
+
+def crc16(data: bytes | bytearray | memoryview) -> int:
+    """标准 Modbus-RTU CRC16 (初值 0xFFFF, 多项式 0xA001, 低字节在前)。"""
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if (crc & 1) else (crc >> 1)
+    return crc
+
+
+def crc_ok(frame: bytes | bytearray) -> bool:
+    return len(frame) >= 4 and crc16(memoryview(frame)[:-2]) == int.from_bytes(frame[-2:], "little")
+
+
+def extract_modbus_frame(
+    buf: bytes | bytearray,
+    slave: int,
+    req_fc: int,
+    expect_len: int,
+) -> bytes | None:
+    """在接收缓冲中滑动提取首个 CRC16 合法的正常响应帧或 5 字节异常响应帧。"""
+    exc_fc = req_fc | 0x80
+    n = len(buf)
+    for i in range(n):
+        if buf[i] != slave or i + 2 > n:
+            continue
+        fc = buf[i + 1]
+        if fc == exc_fc and i + 5 <= n:
+            cand = bytes(buf[i : i + 5])
+            if crc_ok(cand):
+                return cand
+        elif fc == req_fc and i + expect_len <= n:
+            cand = bytes(buf[i : i + expect_len])
+            if crc_ok(cand):
+                return cand
+    return None
+
+
+def parse_pos(resp: bytes, slave: int = SLAVE_ADDR) -> float:
+    """解析 FC03 位置反馈帧 (7 字节: ADDR 03 02 HI LO CRC_L CRC_H), 校验帧头与 CRC。"""
+    if len(resp) != 7 or not crc_ok(resp):
+        raise ModbusCRCError(f"位置帧长度或 CRC 错误: RX={hx(resp)}")
+    if resp[0] != slave or resp[1] != 0x03 or resp[2] != 0x02:
+        raise ModbusProtocolError(f"位置帧头不匹配: RX={hx(resp)}")
+    raw = (resp[3] << 8) | resp[4]
+    if raw > 18000:
+        raise ModbusProtocolError(f"位置原始值超出合理量程: raw={raw}, RX={hx(resp)}")
+    return raw / 100.0
 
 
 def baud_cmd(baud: int, data: int = 8, stop: int = 1, parity: int = 0) -> bytes:
@@ -40,65 +161,389 @@ def baud_cmd(baud: int, data: int = 8, stop: int = 1, parity: int = 0) -> bytes:
     return b + bytes([sum(b[3:]) & 0xFF])
 
 
-async def transact(client: BleakClient, rx_uuid: str, tx_uuid: str, frame: bytes, wait_s: float = 1.0) -> bytes:
+# ---------------- BLE 通信与重试 ----------------
+async def sleep_with_disconnect_guard(sec: float, disconnected_evt: asyncio.Event) -> None:
+    """等待指定秒数; 若期间蓝牙断开则立即唤醒并抛出 BleConnectError。"""
+    if disconnected_evt.is_set():
+        raise BleConnectError("BLE 连接已断开")
+    try:
+        await asyncio.wait_for(disconnected_evt.wait(), timeout=sec)
+        raise BleConnectError("等待期间 BLE 连接意外断开")
+    except asyncio.TimeoutError:
+        return
+
+
+async def transact_once(
+    client: BleakClient,
+    rx_uuid: str,
+    tx_uuid: str,
+    frame: bytes,
+    expect_len: int,
+    disconnected_evt: asyncio.Event,
+    wait_s: float = 1.0,
+) -> bytes:
+    """执行单次 BLE-UART Modbus 事务,校验 CRC 并识别异常帧。"""
+    if not client.is_connected or disconnected_evt.is_set():
+        raise BleConnectError("发送前检测到 BLE 未连接")
+
+    slave = frame[0]
+    req_fc = frame[1]
     buf = bytearray()
-    got = asyncio.Event()
+    frame_ready = asyncio.Event()
+    matched: list[bytes] = []
 
     def on_notify(_, data: bytearray) -> None:
         buf.extend(data)
-        got.set()
+        if not matched:
+            f = extract_modbus_frame(buf, slave, req_fc, expect_len)
+            if f is not None:
+                matched.append(f)
+                frame_ready.set()
 
-    await client.start_notify(rx_uuid, on_notify)
     try:
-        await client.write_gatt_char(tx_uuid, frame, response=False)
+        await client.start_notify(rx_uuid, on_notify)
+    except (BleakError, OSError) as e:
+        raise BleConnectError(f"启用 RX 通知失败: {e}") from e
+
+    try:
         try:
-            await asyncio.wait_for(got.wait(), timeout=wait_s)
-            await asyncio.sleep(0.2)  # 等后续分包
-        except asyncio.TimeoutError:
-            pass
+            await client.write_gatt_char(tx_uuid, frame, response=False)
+        except (BleakError, OSError) as e:
+            raise BleConnectError(f"写入 TX 特征失败: {e}") from e
+
+        wait_frame_task = asyncio.create_task(frame_ready.wait())
+        wait_disc_task = asyncio.create_task(disconnected_evt.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {wait_frame_task, wait_disc_task},
+                timeout=wait_s,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if wait_disc_task in done:
+                raise BleConnectError("等待响应期间 BLE 连接意外断开")
+        finally:
+            wait_frame_task.cancel()
+            wait_disc_task.cancel()
+            await asyncio.gather(wait_frame_task, wait_disc_task, return_exceptions=True)
     finally:
-        await client.stop_notify(rx_uuid)
-    return bytes(buf)
+        if client.is_connected and not disconnected_evt.is_set():
+            try:
+                await client.stop_notify(rx_uuid)
+            except (BleakError, OSError):
+                pass
+
+    if matched:
+        valid_frame = matched[0]
+        if valid_frame[1] == (req_fc | 0x80):
+            raise ModbusExceptionError(req_fc, valid_frame[2], valid_frame)
+        return valid_frame
+
+    if not buf:
+        raise ModbusTimeoutError(f"等待 {wait_s:.2f}s 无响应 (TX={hx(frame)})")
+    raise ModbusCRCError(f"收到 {len(buf)} 字节但帧不完整或 CRC 校验失败: RX={hx(buf)}")
 
 
-async def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--mac", default=DEFAULT_MAC)
+async def transact_retry(
+    client: BleakClient,
+    rx_uuid: str,
+    tx_uuid: str,
+    frame: bytes,
+    expect_len: int,
+    disconnected_evt: asyncio.Event,
+    *,
+    tag: str,
+    retries: int = 3,
+    wait_s: float = 1.0,
+    retry_delay: float = 0.15,
+    validator: Callable[[bytes], None] | None = None,
+) -> bytes:
+    """带重试的 Modbus 事务: 自动对超时、CRC 错误、ACK 不一致及从站忙进行重发。"""
+    last_err: Exception | None = None
+    attempts = max(1, retries)
+
+    for attempt in range(1, attempts + 1):
+        prefix = f"[{tag}]" if attempt == 1 else f"[{tag} retry {attempt}/{attempts}]"
+        print(f"{prefix} TX {hx(frame)}")
+        try:
+            rx = await transact_once(
+                client, rx_uuid, tx_uuid, frame, expect_len, disconnected_evt, wait_s=wait_s
+            )
+            print(f"{prefix} RX {hx(rx)}")
+            if validator is not None:
+                validator(rx)
+            return rx
+        except BleConnectError:
+            raise
+        except ModbusExceptionError as e:
+            print(f"{prefix} {e}", file=sys.stderr)
+            # 仅 0x06 (从站忙) 允许重试, 其余异常码直接终止
+            if e.exc_code != 0x06 or attempt >= attempts:
+                raise
+            last_err = e
+        except (ModbusTimeoutError, ModbusCRCError, ModbusAckError, ModbusProtocolError) as e:
+            print(f"{prefix} 告警: {e}", file=sys.stderr)
+            last_err = e
+            if attempt >= attempts:
+                raise
+
+        await sleep_with_disconnect_guard(retry_delay, disconnected_evt)
+
+    assert last_err is not None
+    raise last_err
+
+
+async def read_position(
+    client: BleakClient,
+    rx_uuid: str,
+    tx_uuid: str,
+    disconnected_evt: asyncio.Event,
+    *,
+    tag: str,
+    retries: int,
+) -> float:
+    """读取并校验当前阀门角度 (°)。"""
+    angle_box: list[float] = []
+
+    def _validate_read(rx: bytes) -> None:
+        angle_box.append(parse_pos(rx))
+
+    await transact_retry(
+        client,
+        rx_uuid,
+        tx_uuid,
+        CMD_READ_POS,
+        expect_len=7,
+        disconnected_evt=disconnected_evt,
+        tag=tag,
+        retries=retries,
+        validator=_validate_read,
+    )
+    ang = angle_box[-1]
+    print(f"[{tag}] position = {ang:.2f}° (CRC OK)")
+    return ang
+
+
+async def write_valve_cmd(
+    client: BleakClient,
+    rx_uuid: str,
+    tx_uuid: str,
+    cmd: bytes,
+    disconnected_evt: asyncio.Event,
+    *,
+    tag: str,
+    retries: int,
+) -> None:
+    """发送 FC06 写命令并严格确认回显 ACK 与发送帧一致。"""
+
+    def _validate_fc06_ack(rx: bytes) -> None:
+        if rx != cmd:
+            raise ModbusAckError(f"FC06 写 ACK 回显不匹配: 期望 {hx(cmd)}, 实际 {hx(rx)}")
+
+    await transact_retry(
+        client,
+        rx_uuid,
+        tx_uuid,
+        cmd,
+        expect_len=8,
+        disconnected_evt=disconnected_evt,
+        tag=tag,
+        retries=retries,
+        validator=_validate_fc06_ack,
+    )
+    print(f"[{tag}] write ACK verified")
+
+
+async def wait_until_reached(
+    client: BleakClient,
+    rx_uuid: str,
+    tx_uuid: str,
+    disconnected_evt: asyncio.Event,
+    *,
+    target_deg: float,
+    tol_deg: float,
+    timeout_s: float,
+    poll_interval_s: float,
+    tx_retries: int,
+    settle_delta_deg: float = 0.3,
+) -> float:
+    """闭环轮询阀门位置, 直到进入目标容差带且读数稳定, 或超时报错。"""
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
+    prev_ang: float | None = None
+    last_ang: float | None = None
+    consecutive_comm_err = 0
+    poll_idx = 0
+
+    while time.monotonic() < deadline:
+        await sleep_with_disconnect_guard(poll_interval_s, disconnected_evt)
+        poll_idx += 1
+        try:
+            ang = await read_position(
+                client,
+                rx_uuid,
+                tx_uuid,
+                disconnected_evt,
+                tag=f"poll#{poll_idx}",
+                retries=tx_retries,
+            )
+            consecutive_comm_err = 0
+        except BleConnectError:
+            raise
+        except (ModbusTimeoutError, ModbusProtocolError) as e:
+            consecutive_comm_err += 1
+            if consecutive_comm_err >= 2:
+                raise
+            print(f"[poll#{poll_idx}] 单次轮询读失败, 继续观察: {e}", file=sys.stderr)
+            continue
+
+        last_ang = ang
+        err = abs(ang - target_deg)
+        settled = prev_ang is not None and abs(ang - prev_ang) <= settle_delta_deg
+        prev_ang = ang
+
+        if err <= tol_deg and settled:
+            elapsed = time.monotonic() - t0
+            print(
+                f"[reached] 到位确认: {ang:.2f}° (目标 {target_deg:.2f}°±{tol_deg:.2f}°, 耗时 {elapsed:.2f}s)"
+            )
+            return ang
+
+    elapsed = time.monotonic() - t0
+    last_str = f"{last_ang:.2f}°" if last_ang is not None else "未知"
+    raise ValveNotReachedError(
+        f"等待 {elapsed:.2f}s 未到位: 当前={last_str}, 目标={target_deg:.2f}°±{tol_deg:.2f}°"
+    )
+
+
+async def connect_with_retry(
+    mac: str,
+    baud: int,
+    conn_retries: int,
+    closing_guard: list[bool],
+    scan_timeout: float = 10.0,
+    conn_timeout: float = 15.0,
+) -> tuple[BleakClient, asyncio.Event]:
+    """带退避重试的 BLE 扫描 + 连接 + 串口参数初始化。"""
+    attempts = max(1, conn_retries)
+    last_err: Exception | None = None
+
+    for attempt in range(1, attempts + 1):
+        print(f"[conn {attempt}/{attempts}] scanning {mac} ...")
+        disconnected_evt = asyncio.Event()
+        client: BleakClient | None = None
+
+        def _on_disconnect(_c: BleakClient) -> None:
+            disconnected_evt.set()
+            if not closing_guard[0]:
+                print("[ble] 告警: 蓝牙连接意外断开 (unexpected disconnect)", file=sys.stderr)
+
+        try:
+            dev = await BleakScanner.find_device_by_address(mac, timeout=scan_timeout)
+            if dev is None:
+                raise BleConnectError(
+                    f"扫描 {scan_timeout:.0f}s 未找到设备 {mac} (检查模块供电及是否被其它主机占用)"
+                )
+
+            client = BleakClient(dev, disconnected_callback=_on_disconnect, timeout=conn_timeout)
+            await client.connect()
+            if not client.is_connected:
+                raise BleConnectError("connect() 返回后未处于已连接状态")
+
+            await client.write_gatt_char(CFG_UUID, baud_cmd(baud), response=True)
+            print(f"[conn {attempt}/{attempts}] connected, module UART set to {baud} 8N1")
+            await sleep_with_disconnect_guard(0.3, disconnected_evt)
+            return client, disconnected_evt
+
+        except (BleConnectError, BleakError, TimeoutError, asyncio.TimeoutError, OSError) as e:
+            last_err = e
+            print(f"[conn {attempt}/{attempts}] 连接失败: {e}", file=sys.stderr)
+            if client is not None:
+                closing_guard[0] = True
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                finally:
+                    closing_guard[0] = False
+            if attempt < attempts:
+                backoff = 1.0 * attempt
+                print(f"[conn] {backoff:.1f}s 后重试...", file=sys.stderr)
+                await asyncio.sleep(backoff)
+
+    raise BleConnectError(f"经过 {attempts} 次尝试仍无法建立 BLE 连接: {last_err}")
+
+
+async def run() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+
+    ap = argparse.ArgumentParser(description="FH-RS RS485 比例阀 BLE 控制工具 (带可靠校验与闭环到位检测)")
+    ap.add_argument("--mac", default=DEFAULT_MAC, help=f"BLE 模块 MAC (默认 {DEFAULT_MAC})")
     ap.add_argument("--action", choices=("read", "open", "close"), default="read")
     ap.add_argument("--baud", type=int, default=9600, help="模块串口波特率(每次连接都会下发)")
     ap.add_argument("--chan", choices=tuple(UART_CHARS), default="fff", help="透传通道 fff(默认)/ffe")
+    ap.add_argument("--conn-retries", type=int, default=3, help="BLE 连接最大尝试次数 (默认 3)")
+    ap.add_argument("--tx-retries", type=int, default=3, help="单次 Modbus 事务最大尝试次数 (默认 3)")
+    ap.add_argument("--tol", type=float, default=3.0, help="到位角度容差 ° (默认 3.0, 手册精度 ±3%%≈±2.7°)")
+    ap.add_argument("--reach-timeout", type=float, default=6.5, help="到位等待超时秒数 (默认 6.5s)")
+    ap.add_argument("--poll-interval", type=float, default=0.3, help="到位轮询间隔秒数 (默认 0.3s)")
     args = ap.parse_args()
+
     rx_uuid, tx_uuid = UART_CHARS[args.chan]
+    client: BleakClient | None = None
+    closing_guard = [False]
 
-    print(f"scan {args.mac} ...")
-    dev = await BleakScanner.find_device_by_address(args.mac, timeout=15)
-    if dev is None:
-        print("未找到设备:检查模块供电,并确保 BleUart/系统蓝牙没有占用连接", file=sys.stderr)
-        return 2
+    try:
+        client, disconnected_evt = await connect_with_retry(
+            args.mac, args.baud, conn_retries=args.conn_retries, closing_guard=closing_guard
+        )
+        print(f"channel={args.chan}")
 
-    async with BleakClient(dev, timeout=20) as client:
-        print(f"connected, chan={args.chan}")
-        await client.write_gatt_char(CFG_UUID, baud_cmd(args.baud), response=True)
-        print(f"module UART set to {args.baud} 8N1")
-        await asyncio.sleep(0.3)
+        await read_position(
+            client, rx_uuid, tx_uuid, disconnected_evt, tag="before", retries=args.tx_retries
+        )
 
-        async def do_read(tag: str) -> None:
-            print(f"[{tag}] TX {hx(CMD_READ_POS)}")
-            rx = await transact(client, rx_uuid, tx_uuid, CMD_READ_POS)
-            print(f"[{tag}] RX {hx(rx)}")
-            ang = parse_pos(rx)
-            print(f"[{tag}] position ≈ {ang:.2f}°" if ang is not None else f"[{tag}] no valid position frame")
-
-        await do_read("before")
         if args.action in ("open", "close"):
             cmd = CMD_SET_90 if args.action == "open" else CMD_SET_0
-            print(f"[{args.action}] TX {hx(cmd)}")
-            rx = await transact(client, rx_uuid, tx_uuid, cmd)
-            print(f"[{args.action}] RX {hx(rx)}")
-            await asyncio.sleep(5.0)  # 行程 <5s
-            await do_read("after")
-    return 0
+            target_deg = 90.0 if args.action == "open" else 0.0
+
+            await write_valve_cmd(
+                client, rx_uuid, tx_uuid, cmd, disconnected_evt, tag=args.action, retries=args.tx_retries
+            )
+            await wait_until_reached(
+                client,
+                rx_uuid,
+                tx_uuid,
+                disconnected_evt,
+                target_deg=target_deg,
+                tol_deg=args.tol,
+                timeout_s=args.reach_timeout,
+                poll_interval_s=args.poll_interval,
+                tx_retries=args.tx_retries,
+            )
+
+        return EXIT_OK
+
+    except BleConnectError as e:
+        print(f"[ERROR][EXIT={EXIT_CONNECT_ERR}] 蓝牙连接错误: {e}", file=sys.stderr)
+        return EXIT_CONNECT_ERR
+    except ModbusTimeoutError as e:
+        print(f"[ERROR][EXIT={EXIT_TIMEOUT_ERR}] 通信超时: {e}", file=sys.stderr)
+        return EXIT_TIMEOUT_ERR
+    except ModbusProtocolError as e:
+        print(f"[ERROR][EXIT={EXIT_PROTOCOL_ERR}] 协议校验错误: {e}", file=sys.stderr)
+        return EXIT_PROTOCOL_ERR
+    except ValveNotReachedError as e:
+        print(f"[ERROR][EXIT={EXIT_NOT_REACHED}] 阀门未到位: {e}", file=sys.stderr)
+        return EXIT_NOT_REACHED
+    finally:
+        if client is not None and client.is_connected:
+            closing_guard[0] = True
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(main()))
+    raise SystemExit(asyncio.run(run()))
