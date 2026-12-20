@@ -174,83 +174,93 @@ async def sleep_with_disconnect_guard(sec: float, disconnected_evt: asyncio.Even
         return
 
 
-async def transact_once(
-    client: BleakClient,
-    rx_uuid: str,
-    tx_uuid: str,
-    frame: bytes,
-    expect_len: int,
-    disconnected_evt: asyncio.Event,
-    wait_s: float = 1.0,
-) -> bytes:
-    """执行单次 BLE-UART Modbus 事务,校验 CRC 并识别异常帧。"""
-    if not client.is_connected or disconnected_evt.is_set():
-        raise BleConnectError("发送前检测到 BLE 未连接")
+class BleUartLink:
+    """BLE 透传链路: 连接后只订阅一次 RX 通知, 事务间复用, 省去每次 start/stop_notify 的 GATT 往返。"""
 
-    slave = frame[0]
-    req_fc = frame[1]
-    buf = bytearray()
-    frame_ready = asyncio.Event()
-    matched: list[bytes] = []
+    RX_BUF_MAX = 256
 
-    def on_notify(_, data: bytearray) -> None:
-        buf.extend(data)
-        if not matched:
-            f = extract_modbus_frame(buf, slave, req_fc, expect_len)
-            if f is not None:
-                matched.append(f)
-                frame_ready.set()
+    def __init__(
+        self, client: BleakClient, rx_uuid: str, tx_uuid: str, disconnected_evt: asyncio.Event
+    ) -> None:
+        self.client = client
+        self.rx_uuid = rx_uuid
+        self.tx_uuid = tx_uuid
+        self.disconnected_evt = disconnected_evt
+        self._buf = bytearray()
+        self._rx_evt = asyncio.Event()
+        self._lock = asyncio.Lock()
+        self._disc_watch: asyncio.Task | None = None
 
-    try:
-        await client.start_notify(rx_uuid, on_notify)
-    except (BleakError, OSError) as e:
-        raise BleConnectError(f"启用 RX 通知失败: {e}") from e
+    @property
+    def is_connected(self) -> bool:
+        return self.client.is_connected and not self.disconnected_evt.is_set()
 
-    try:
+    def _on_notify(self, _char: object, data: bytearray) -> None:
+        self._buf.extend(data)
+        if len(self._buf) > self.RX_BUF_MAX:
+            del self._buf[: -self.RX_BUF_MAX]
+        self._rx_evt.set()
+
+    async def _watch_disconnect(self) -> None:
+        await self.disconnected_evt.wait()
+        self._rx_evt.set()
+
+    async def start(self) -> None:
         try:
-            await client.write_gatt_char(tx_uuid, frame, response=False)
+            await self.client.start_notify(self.rx_uuid, self._on_notify)
         except (BleakError, OSError) as e:
-            raise BleConnectError(f"写入 TX 特征失败: {e}") from e
+            raise BleConnectError(f"启用 RX 通知失败: {e}") from e
+        self._disc_watch = asyncio.create_task(self._watch_disconnect())
 
-        wait_frame_task = asyncio.create_task(frame_ready.wait())
-        wait_disc_task = asyncio.create_task(disconnected_evt.wait())
-        try:
-            done, _ = await asyncio.wait(
-                {wait_frame_task, wait_disc_task},
-                timeout=wait_s,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if wait_disc_task in done:
-                raise BleConnectError("等待响应期间 BLE 连接意外断开")
-        finally:
-            wait_frame_task.cancel()
-            wait_disc_task.cancel()
-            await asyncio.gather(wait_frame_task, wait_disc_task, return_exceptions=True)
-    finally:
-        if client.is_connected and not disconnected_evt.is_set():
+    async def close(self) -> None:
+        if self._disc_watch is not None:
+            self._disc_watch.cancel()
+            await asyncio.gather(self._disc_watch, return_exceptions=True)
+            self._disc_watch = None
+
+    async def transact(self, frame: bytes, expect_len: int, wait_s: float) -> bytes:
+        """执行单次 Modbus 事务, 校验 CRC 并识别异常帧。"""
+        async with self._lock:
+            if not self.is_connected:
+                raise BleConnectError("发送前检测到 BLE 未连接")
+
+            slave, req_fc = frame[0], frame[1]
+            self._buf.clear()
+            self._rx_evt.clear()
             try:
-                await client.stop_notify(rx_uuid)
-            except (BleakError, OSError):
-                pass
+                await self.client.write_gatt_char(self.tx_uuid, frame, response=False)
+            except (BleakError, OSError) as e:
+                raise BleConnectError(f"写入 TX 特征失败: {e}") from e
 
-    if matched:
-        valid_frame = matched[0]
-        if valid_frame[1] == (req_fc | 0x80):
-            raise ModbusExceptionError(req_fc, valid_frame[2], valid_frame)
-        return valid_frame
+            deadline = time.monotonic() + wait_s
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(self._rx_evt.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                self._rx_evt.clear()
+                if self.disconnected_evt.is_set():
+                    raise BleConnectError("等待响应期间 BLE 连接意外断开")
+                f = extract_modbus_frame(self._buf, slave, req_fc, expect_len)
+                if f is not None:
+                    if f[1] == (req_fc | 0x80):
+                        raise ModbusExceptionError(req_fc, f[2], f)
+                    return f
 
-    if not buf:
-        raise ModbusTimeoutError(f"等待 {wait_s:.2f}s 无响应 (TX={hx(frame)})")
-    raise ModbusCRCError(f"收到 {len(buf)} 字节但帧不完整或 CRC 校验失败: RX={hx(buf)}")
+            if not self._buf:
+                raise ModbusTimeoutError(f"等待 {wait_s:.2f}s 无响应 (TX={hx(frame)})")
+            raise ModbusCRCError(
+                f"收到 {len(self._buf)} 字节但帧不完整或 CRC 校验失败: RX={hx(self._buf)}"
+            )
 
 
 async def transact_retry(
-    client: BleakClient,
-    rx_uuid: str,
-    tx_uuid: str,
+    link: BleUartLink,
     frame: bytes,
     expect_len: int,
-    disconnected_evt: asyncio.Event,
     *,
     tag: str,
     retries: int = 3,
@@ -266,9 +276,7 @@ async def transact_retry(
         prefix = f"[{tag}]" if attempt == 1 else f"[{tag} retry {attempt}/{attempts}]"
         print(f"{prefix} TX {hx(frame)}")
         try:
-            rx = await transact_once(
-                client, rx_uuid, tx_uuid, frame, expect_len, disconnected_evt, wait_s=wait_s
-            )
+            rx = await link.transact(frame, expect_len, wait_s)
             print(f"{prefix} RX {hx(rx)}")
             if validator is not None:
                 validator(rx)
@@ -287,21 +295,13 @@ async def transact_retry(
             if attempt >= attempts:
                 raise
 
-        await sleep_with_disconnect_guard(retry_delay, disconnected_evt)
+        await sleep_with_disconnect_guard(retry_delay, link.disconnected_evt)
 
     assert last_err is not None
     raise last_err
 
 
-async def read_position(
-    client: BleakClient,
-    rx_uuid: str,
-    tx_uuid: str,
-    disconnected_evt: asyncio.Event,
-    *,
-    tag: str,
-    retries: int,
-) -> float:
+async def read_position(link: BleUartLink, *, tag: str, retries: int) -> float:
     """读取并校验当前阀门角度 (°)。"""
     angle_box: list[float] = []
 
@@ -309,31 +309,14 @@ async def read_position(
         angle_box.append(parse_pos(rx))
 
     await transact_retry(
-        client,
-        rx_uuid,
-        tx_uuid,
-        CMD_READ_POS,
-        expect_len=7,
-        disconnected_evt=disconnected_evt,
-        tag=tag,
-        retries=retries,
-        validator=_validate_read,
+        link, CMD_READ_POS, expect_len=7, tag=tag, retries=retries, validator=_validate_read
     )
     ang = angle_box[-1]
     print(f"[{tag}] position = {ang:.2f}° (CRC OK)")
     return ang
 
 
-async def write_valve_cmd(
-    client: BleakClient,
-    rx_uuid: str,
-    tx_uuid: str,
-    cmd: bytes,
-    disconnected_evt: asyncio.Event,
-    *,
-    tag: str,
-    retries: int,
-) -> None:
+async def write_valve_cmd(link: BleUartLink, cmd: bytes, *, tag: str, retries: int) -> None:
     """发送 FC06 写命令并严格确认回显 ACK 与发送帧一致。"""
 
     def _validate_fc06_ack(rx: bytes) -> None:
@@ -341,24 +324,13 @@ async def write_valve_cmd(
             raise ModbusAckError(f"FC06 写 ACK 回显不匹配: 期望 {hx(cmd)}, 实际 {hx(rx)}")
 
     await transact_retry(
-        client,
-        rx_uuid,
-        tx_uuid,
-        cmd,
-        expect_len=8,
-        disconnected_evt=disconnected_evt,
-        tag=tag,
-        retries=retries,
-        validator=_validate_fc06_ack,
+        link, cmd, expect_len=8, tag=tag, retries=retries, validator=_validate_fc06_ack
     )
     print(f"[{tag}] write ACK verified")
 
 
 async def wait_until_reached(
-    client: BleakClient,
-    rx_uuid: str,
-    tx_uuid: str,
-    disconnected_evt: asyncio.Event,
+    link: BleUartLink,
     *,
     target_deg: float,
     tol_deg: float,
@@ -376,17 +348,10 @@ async def wait_until_reached(
     poll_idx = 0
 
     while time.monotonic() < deadline:
-        await sleep_with_disconnect_guard(poll_interval_s, disconnected_evt)
+        await sleep_with_disconnect_guard(poll_interval_s, link.disconnected_evt)
         poll_idx += 1
         try:
-            ang = await read_position(
-                client,
-                rx_uuid,
-                tx_uuid,
-                disconnected_evt,
-                tag=f"poll#{poll_idx}",
-                retries=tx_retries,
-            )
+            ang = await read_position(link, tag=f"poll#{poll_idx}", retries=tx_retries)
             consecutive_comm_err = 0
         except BleConnectError:
             raise
@@ -535,6 +500,7 @@ async def run() -> int:
 
     rx_uuid, tx_uuid = UART_CHARS[args.chan]
     client: BleakClient | None = None
+    link: BleUartLink | None = None
     closing_guard = [False]
 
     try:
@@ -547,23 +513,18 @@ async def run() -> int:
             direct=not args.scan,
         )
         print(f"channel={args.chan}")
+        link = BleUartLink(client, rx_uuid, tx_uuid, disconnected_evt)
+        await link.start()
 
-        await read_position(
-            client, rx_uuid, tx_uuid, disconnected_evt, tag="before", retries=args.tx_retries
-        )
+        await read_position(link, tag="before", retries=args.tx_retries)
 
         if args.action in ("open", "close"):
             cmd = CMD_SET_90 if args.action == "open" else CMD_SET_0
             target_deg = 90.0 if args.action == "open" else 0.0
 
-            await write_valve_cmd(
-                client, rx_uuid, tx_uuid, cmd, disconnected_evt, tag=args.action, retries=args.tx_retries
-            )
+            await write_valve_cmd(link, cmd, tag=args.action, retries=args.tx_retries)
             await wait_until_reached(
-                client,
-                rx_uuid,
-                tx_uuid,
-                disconnected_evt,
+                link,
                 target_deg=target_deg,
                 tol_deg=args.tol,
                 timeout_s=args.reach_timeout,
@@ -586,6 +547,8 @@ async def run() -> int:
         print(f"[ERROR][EXIT={EXIT_NOT_REACHED}] 阀门未到位: {e}", file=sys.stderr)
         return EXIT_NOT_REACHED
     finally:
+        if link is not None:
+            await link.close()
         if client is not None and client.is_connected:
             closing_guard[0] = True
             try:
