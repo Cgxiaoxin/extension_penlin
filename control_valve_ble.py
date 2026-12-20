@@ -28,7 +28,8 @@ import time
 from typing import Callable
 
 from bleak import BleakClient, BleakScanner
-from bleak.exc import BleakError
+from bleak.backends.device import BLEDevice
+from bleak.exc import BleakDeviceNotFoundError, BleakError
 
 DEFAULT_MAC = "DC:04:5A:0E:3A:9E"
 SLAVE_ADDR = 0x01
@@ -415,22 +416,39 @@ async def wait_until_reached(
     )
 
 
+def bluez_cached_device(mac: str, adapter: str) -> BLEDevice:
+    """按 BlueZ D-Bus 路径构造设备对象, 跳过扫描直连 (要求 BlueZ 对象树中已有该设备)。"""
+    mac = mac.upper()
+    adapter_path = f"/org/bluez/{adapter}"
+    path = f"{adapter_path}/dev_{mac.replace(':', '_')}"
+    return BLEDevice(mac, None, {"path": path, "props": {"Adapter": adapter_path, "Alias": mac}})
+
+
 async def connect_with_retry(
     mac: str,
     baud: int,
     conn_retries: int,
     closing_guard: list[bool],
+    *,
+    adapter: str = "hci0",
+    direct: bool = True,
     scan_timeout: float = 10.0,
     conn_timeout: float = 15.0,
 ) -> tuple[BleakClient, asyncio.Event]:
-    """带退避重试的 BLE 扫描 + 连接 + 串口参数初始化。"""
+    """带退避重试的 BLE 连接 + 串口参数初始化。
+
+    direct=True 时优先按 BlueZ 缓存路径直连 (省去 1~10s 扫描), 设备不在 BlueZ 缓存中时回退扫描。
+    """
     attempts = max(1, conn_retries)
     last_err: Exception | None = None
+    use_direct = direct
+    attempt = 0
 
-    for attempt in range(1, attempts + 1):
-        print(f"[conn {attempt}/{attempts}] scanning {mac} ...")
+    while attempt < attempts:
+        attempt += 1
         disconnected_evt = asyncio.Event()
         client: BleakClient | None = None
+        t0 = time.monotonic()
 
         def _on_disconnect(_c: BleakClient) -> None:
             disconnected_evt.set()
@@ -438,24 +456,48 @@ async def connect_with_retry(
                 print("[ble] 告警: 蓝牙连接意外断开 (unexpected disconnect)", file=sys.stderr)
 
         try:
-            dev = await BleakScanner.find_device_by_address(mac, timeout=scan_timeout)
-            if dev is None:
-                raise BleConnectError(
-                    f"扫描 {scan_timeout:.0f}s 未找到设备 {mac} (检查模块供电及是否被其它主机占用)"
+            if use_direct:
+                print(f"[conn {attempt}/{attempts}] direct connect {mac} (BlueZ cache) ...")
+                dev = bluez_cached_device(mac, adapter)
+            else:
+                print(f"[conn {attempt}/{attempts}] scanning {mac} ...")
+                dev = await BleakScanner.find_device_by_address(
+                    mac, timeout=scan_timeout, bluez={"adapter": adapter}
                 )
+                if dev is None:
+                    raise BleConnectError(
+                        f"扫描 {scan_timeout:.0f}s 未找到设备 {mac} (检查模块供电及是否被其它主机占用)"
+                    )
+            t_found = time.monotonic()
 
             client = BleakClient(dev, disconnected_callback=_on_disconnect, timeout=conn_timeout)
-            await client.connect()
+            await client.connect(dangerous_use_bleak_cache=True)
             if not client.is_connected:
                 raise BleConnectError("connect() 返回后未处于已连接状态")
+            t_conn = time.monotonic()
 
             await client.write_gatt_char(CFG_UUID, baud_cmd(baud), response=True)
-            print(f"[conn {attempt}/{attempts}] connected, module UART set to {baud} 8N1")
+            print(
+                f"[conn {attempt}/{attempts}] connected, module UART set to {baud} 8N1 "
+                f"(find {t_found - t0:.2f}s, connect {t_conn - t_found:.2f}s, "
+                f"cfg {time.monotonic() - t_conn:.2f}s)"
+            )
             await sleep_with_disconnect_guard(0.3, disconnected_evt)
             return client, disconnected_evt
 
         except (BleConnectError, BleakError, TimeoutError, asyncio.TimeoutError, OSError) as e:
             last_err = e
+            cache_miss = isinstance(e, BleakDeviceNotFoundError) or (
+                isinstance(e, BleakError) and "not found" in str(e)
+            )
+            if use_direct and cache_miss:
+                # 缓存未命中不计入重试次数, 立即改为扫描
+                print(f"[conn {attempt}/{attempts}] BlueZ 缓存中无该设备, 回退扫描", file=sys.stderr)
+                use_direct = False
+                attempt -= 1
+                continue
+            # 直连失败后改用扫描, 以刷新 BlueZ 设备对象
+            use_direct = False
             print(f"[conn {attempt}/{attempts}] 连接失败: {e}", file=sys.stderr)
             if client is not None:
                 closing_guard[0] = True
@@ -482,6 +524,8 @@ async def run() -> int:
     ap.add_argument("--action", choices=("read", "open", "close"), default="read")
     ap.add_argument("--baud", type=int, default=9600, help="模块串口波特率(每次连接都会下发)")
     ap.add_argument("--chan", choices=tuple(UART_CHARS), default="fff", help="透传通道 fff(默认)/ffe")
+    ap.add_argument("--adapter", default="hci0", help="BlueZ 适配器 (默认 hci0)")
+    ap.add_argument("--scan", action="store_true", help="强制先扫描再连接 (默认按 BlueZ 缓存直连, 失败自动回退扫描)")
     ap.add_argument("--conn-retries", type=int, default=3, help="BLE 连接最大尝试次数 (默认 3)")
     ap.add_argument("--tx-retries", type=int, default=3, help="单次 Modbus 事务最大尝试次数 (默认 3)")
     ap.add_argument("--tol", type=float, default=3.0, help="到位角度容差 ° (默认 3.0, 手册精度 ±3%%≈±2.7°)")
@@ -495,7 +539,12 @@ async def run() -> int:
 
     try:
         client, disconnected_evt = await connect_with_retry(
-            args.mac, args.baud, conn_retries=args.conn_retries, closing_guard=closing_guard
+            args.mac,
+            args.baud,
+            conn_retries=args.conn_retries,
+            closing_guard=closing_guard,
+            adapter=args.adapter,
+            direct=not args.scan,
         )
         print(f"channel={args.chan}")
 
