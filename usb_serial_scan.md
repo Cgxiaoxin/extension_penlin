@@ -109,7 +109,8 @@ Ubuntu 下不应拿它当“开喷/关喷”程序；乱点下载有刷掉 MCU �
 ### 探测脚本
 
 ```bash
-python3 /data/coding/tianji/extension_penlin/probe_relay_serial.py
+# 在仓库根目录执行
+python3 probe_relay_serial.py
 ```
 
 结果摘要：
